@@ -1,6 +1,10 @@
 name: Build
 
-on: [push]
+# Fork (tuxfoo-build): the tuxfoo release tags are built by tuxfoo-release.yml.
+# This workflow's F-Droid version-file check would always fail on them.
+on:
+  push:
+    tags-ignore: ['v*-tuxfoo*']
 
 # The job only builds and asserts; nothing here writes to the repository, so
 # the workflow token gets read access and no more. actions/checkout persists
