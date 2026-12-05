@@ -4,6 +4,8 @@ name: Build
 # This workflow's F-Droid version-file check would always fail on them.
 on:
   push:
+    # Listing only tags-ignore would stop branch pushes from running this workflow.
+    branches: ['**']
     tags-ignore: ['v*-tuxfoo*']
 
 # The job only builds and asserts; nothing here writes to the repository, so
