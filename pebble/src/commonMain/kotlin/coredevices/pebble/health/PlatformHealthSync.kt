@@ -4,8 +4,6 @@ import co.touchlab.kermit.Logger
 import com.viktormykhailiv.kmp.health.HealthDataType
 import com.viktormykhailiv.kmp.health.HealthManager
 import com.viktormykhailiv.kmp.health.HealthRecord
-import com.viktormykhailiv.kmp.health.records.ExerciseSessionRecord
-import com.viktormykhailiv.kmp.health.records.ExerciseType
 import com.viktormykhailiv.kmp.health.records.HeartRateRecord
 import com.viktormykhailiv.kmp.health.records.SleepSessionRecord
 import com.viktormykhailiv.kmp.health.records.SleepStageType
@@ -23,13 +21,21 @@ import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.datetime.DatePeriod
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.atStartOfDayIn
+import kotlinx.datetime.minus
+import kotlinx.datetime.todayIn
+import kotlin.time.Clock
 import kotlin.time.Duration.Companion.minutes
-import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 internal expect fun exerciseWriteTypes(): List<HealthDataType>
 
 internal expect fun supportsSleepWriting(): Boolean
+
+/** Shows the platform permission dialog for [PlatformHealthSync.RequestedWriteTypes]. */
+internal expect suspend fun requestHealthPermissionsWithDialog(healthManager: HealthManager)
 
 class PlatformHealthSync(
     private val libPebble: LibPebble,
@@ -37,6 +43,8 @@ class PlatformHealthSync(
     private val appResumed: AppResumed,
     private val healthManager: HealthManager,
     private val healthDataApi: HealthDataApi,
+    private val exerciseRecordWriter: ExerciseRecordWriter,
+    private val restingHeartRateWriter: RestingHeartRateWriter,
 ) {
     private val logger = Logger.withTag("PlatformHealthSync")
 
@@ -60,11 +68,19 @@ class PlatformHealthSync(
 
     companion object {
         val RequestedReadTypes = emptyList<HealthDataType>()
-        val RequestedWriteTypes = listOf(
+        /** Needed for sync to run at all. */
+        val RequiredWriteTypes = listOf(
             HealthDataType.Steps,
             HealthDataType.HeartRate,
             HealthDataType.Sleep,
-        ) + exerciseWriteTypes()
+        )
+        /**
+         * Requested alongside the required types but optional: users who record workouts in
+         * another app can deny them, and everything else keeps syncing. Watch-detected
+         * workouts are then not written.
+         */
+        val OptionalExerciseWriteTypes = exerciseWriteTypes()
+        val RequestedWriteTypes = RequiredWriteTypes + OptionalExerciseWriteTypes
     }
 
     /** Check if the health platform is available on this device. */
@@ -72,32 +88,59 @@ class PlatformHealthSync(
         return healthManager.isAvailable().getOrDefault(false)
     }
 
-    /** Request write permissions. Returns true if granted. */
+    /**
+     * Request write permissions. Returns true if the required ones are granted; the exercise
+     * types are optional. The dialog is skipped when the required ones are already granted, so
+     * a user who denied exercise isn't asked again each time sync is turned on.
+     */
     suspend fun requestPermissions(): Boolean {
-        val result = try {
-            healthManager.requestAuthorization(
-                readTypes = RequestedReadTypes,
-                writeTypes = RequestedWriteTypes,
-            )
-        } catch (e: Exception) {
-            logger.w(e) { "Health platform doesn't support requested types" }
-            tracker.setEnabled(false)
-            return false
+        val showDialog = !hasPermission()
+        if (showDialog) {
+            try {
+                requestHealthPermissionsWithDialog(healthManager)
+            } catch (e: Exception) {
+                logger.w(e) { "Health platform doesn't support requested types" }
+                tracker.setEnabled(false)
+                return false
+            }
         }
-        val success = result.getOrDefault(false)
-        logger.v { "requestPermissions success=$success" }
+        val success = hasPermission()
+        logger.v { "requestPermissions success=$success exercise=${hasExercisePermission()}" }
         tracker.setEnabled(success)
+        if (success && !showDialog) {
+            // The main dialog (which includes resting HR) was skipped because the required
+            // permissions were already granted, e.g. sync set up before resting HR existed.
+            // Optional: declining it leaves the rest of the sync unaffected.
+            requestRestingHeartRatePermission()
+        }
         GlobalScope.launch {
             sync()
         }
         return success
     }
 
+    /** True when the platform supports resting HR but its (optional) write permission is missing. */
+    suspend fun isRestingHeartRatePermissionMissing(): Boolean =
+        restingHeartRateWriter.isSupported() && !restingHeartRateWriter.isGranted()
+
+    suspend fun requestRestingHeartRatePermission(): Boolean {
+        val granted = try {
+            restingHeartRateWriter.requestPermission()
+        } catch (e: Exception) {
+            logger.w(e) { "Resting heart rate permission request failed" }
+            false
+        }
+        logger.v { "requestRestingHeartRatePermission granted=$granted" }
+        if (granted) GlobalScope.launch { sync() }
+        return granted
+    }
+
+    /** True when the types sync can't work without are granted. Exercise is optional. */
     suspend fun hasPermission(): Boolean {
         val result = try {
             healthManager.isAuthorized(
                 readTypes = RequestedReadTypes,
-                writeTypes = RequestedWriteTypes,
+                writeTypes = RequiredWriteTypes,
             )
         } catch (e: Exception) {
             logger.w(e) { "Health platform doesn't support requested types" }
@@ -119,6 +162,7 @@ class PlatformHealthSync(
             }
             syncStepsAndHeartRate()
             syncOverlays()
+            syncRestingHeartRate()
             logger.d { "Health platform sync completed" }
         } catch (e: Exception) {
             logger.e(e) { "Health platform sync failed" }
@@ -180,6 +224,42 @@ class PlatformHealthSync(
         }
     }
 
+    /**
+     * Edits an activity in the app and, if it reached the health platform, updates the
+     * platform record too (delete the old one, write the edited one).
+     */
+    suspend fun editActivity(original: OverlayDataEntity, edited: OverlayDataEntity) {
+        healthDataApi.editActivity(original, edited)
+        if (!platformMayHaveActivity()) return
+        exerciseRecordWriter.delete(original).onFailure {
+            logger.e(it) { "Failed to remove edited activity from health platform" }
+        }
+        exerciseRecordWriter.write(listOf(edited)).onFailure {
+            logger.e(it) { "Failed to write edited activity to health platform" }
+        }
+    }
+
+    /** Deletes an activity in the app and from the health platform. */
+    suspend fun deleteActivity(original: OverlayDataEntity) {
+        healthDataApi.deleteActivity(original)
+        if (!platformMayHaveActivity()) return
+        exerciseRecordWriter.delete(original).onFailure {
+            logger.e(it) { "Failed to remove deleted activity from health platform" }
+        }
+    }
+
+    /** Platform records can only be touched with sync on and the exercise permission granted. */
+    private suspend fun platformMayHaveActivity(): Boolean =
+        tracker.enabled.value && hasExercisePermission()
+
+    private suspend fun hasExercisePermission(): Boolean = try {
+        healthManager.isAuthorized(readTypes = emptyList(), writeTypes = OptionalExerciseWriteTypes)
+            .getOrDefault(false)
+    } catch (e: Exception) {
+        logger.w(e) { "Exercise permission check failed" }
+        false
+    }
+
     private suspend fun syncOverlays() {
         val lastTimestamp = tracker.lastSyncedOverlayTimestamp
         val sleepTypes = listOf(
@@ -218,40 +298,19 @@ class PlatformHealthSync(
             maxSyncedTimestamp = maxOf(maxSyncedTimestamp, sleepOverlays.maxOf { it.startTime })
         }
 
-        // Write exercise records separately
-        val exerciseRecords = mutableListOf<HealthRecord>()
-        for (overlay in exerciseOverlays) {
-            if (overlay.duration <= 0) continue
-            val startTime = Instant.fromEpochSeconds(overlay.startTime)
-            val endTime = startTime + overlay.duration.seconds
-
-            val overlayType = OverlayType.fromValue(overlay.type) ?: continue
-            val exerciseType = when (overlayType) {
-                OverlayType.Walk -> ExerciseType.Walking
-                OverlayType.Run -> ExerciseType.Running
-                OverlayType.OpenWorkout -> ExerciseType.OtherWorkout
-                else -> continue
-            }
-
-            exerciseRecords += ExerciseSessionRecord(
-                startTime = startTime,
-                endTime = endTime,
-                exerciseType = exerciseType,
-                title = when (overlayType) {
-                    OverlayType.Walk -> "Walk"
-                    OverlayType.Run -> "Run"
-                    OverlayType.OpenWorkout -> "Workout"
-                    else -> null
-                },
-                exerciseRoute = null,
-                metadata = createMetadata(overlay.startTime, "exercise"),
-            )
+        // Write exercise records separately. Without the (optional) exercise permission they are
+        // skipped and still marked synced, so granting it later doesn't backfill old workouts.
+        val writeExercise = exerciseOverlays.isNotEmpty() && hasExercisePermission()
+        if (exerciseOverlays.isNotEmpty() && !writeExercise) {
+            logger.d { "Exercise permission not granted; skipping ${exerciseOverlays.size} workouts" }
         }
-        if (exerciseRecords.isNotEmpty()) {
-            val result = healthManager.writeData(exerciseRecords)
+        if (writeExercise) {
+            // Written directly with stable ids (see ExerciseRecordWriter) so in-app edits and
+            // deletes can find the record again.
+            val result = exerciseRecordWriter.write(exerciseOverlays)
             if (result.isSuccess) {
                 maxSyncedTimestamp = maxOf(maxSyncedTimestamp, exerciseOverlays.maxOf { it.startTime })
-                logger.d { "Synced ${exerciseRecords.size} exercise records" }
+                logger.d { "Synced ${exerciseOverlays.size} exercise records" }
             } else {
                 logger.e { "Failed to write exercise records: ${result.exceptionOrNull()}" }
             }
@@ -261,6 +320,33 @@ class PlatformHealthSync(
 
         if (maxSyncedTimestamp > lastTimestamp) {
             tracker.lastSyncedOverlayTimestamp = maxSyncedTimestamp
+        }
+    }
+
+    private suspend fun syncRestingHeartRate() {
+        if (!restingHeartRateWriter.isGranted()) return
+        val timeZone = TimeZone.currentSystemDefault()
+        val today = Clock.System.todayIn(timeZone)
+        val computed = (0 until RESTING_HR_LOOKBACK_DAYS).mapNotNull { daysAgo ->
+            val day = today.minus(DatePeriod(days = daysAgo))
+            val dayStart = day.atStartOfDayIn(timeZone).epochSeconds
+            // Same calculation the Health tab shows; null when the night has too few readings.
+            val bpm = libPebble.getRestingHeartRate(dayStart) ?: return@mapNotNull null
+            val wake = libPebble.getDailySleepSession(dayStart)?.lastEnd ?: return@mapNotNull null
+            RestingHeartRateEntry(epochDay = day.toEpochDays().toLong(), wakeEpochSec = wake, bpm = bpm)
+        }
+        val written = tracker.restingHrWritten
+        val toWrite = restingHrEntriesToWrite(computed, written)
+        if (toWrite.isEmpty()) return
+
+        val result = restingHeartRateWriter.write(toWrite)
+        if (result.isSuccess) {
+            val oldestKept = today.minus(DatePeriod(days = RESTING_HR_LOOKBACK_DAYS)).toEpochDays().toLong()
+            tracker.restingHrWritten = (written + toWrite.associateBy { it.epochDay })
+                .filterKeys { it >= oldestKept }
+            logger.d { "Synced ${toWrite.size} resting heart rate records" }
+        } else {
+            logger.e { "Failed to write resting heart rate records: ${result.exceptionOrNull()}" }
         }
     }
 
