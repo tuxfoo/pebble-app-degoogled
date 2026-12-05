@@ -54,7 +54,7 @@ class FixedColorSentinelTest {
     )
 
     /** The Health tab keeps upstream's colors (CLAUDE.md, same rule); their names are flagged elsewhere. */
-    private val exemptFiles = setOf("$ui/HealthCharts.kt", "$ui/HealthScreen.kt")
+    private val exemptFiles = setOf("$ui/HealthActivities.kt", "$ui/HealthCharts.kt", "$ui/HealthScreen.kt")
 
     /** libpebble3 holds no composables ([everyFileWithAComposableIsScanned]); experimental is not in the build. */
     private val unscannedModules = setOf("libpebble3", "experimental")

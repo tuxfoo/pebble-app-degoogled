@@ -211,7 +211,8 @@ Firebase stubs, the unplugged Ring module) lives in `DESIGN_NOTES.md`.
   for a color shown as data, such as the watch colors a color picker
   offers, or for the black or white drawn on one to contrast with it. This
   applies to code a change adds, upstream picks included. The Health tab
-  (`HealthScreen.kt`, `HealthCharts.kt`) keeps upstream's colors, an
+  (`HealthScreen.kt`, `HealthCharts.kt`, and `HealthActivities.kt`, whose
+  activity list reuses the activity card) keeps upstream's colors, an
   exception that keeps its upstream picks cheap. `FixedColorSentinelTest`
   in `:androidApp` checks main Kotlin files whole, not only their
   composables (its KDoc lists the spellings it flags and the paths it
